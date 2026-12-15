@@ -1,6 +1,14 @@
 // Export the generated bindings to the app.
 export * as payjoin from "./generated/payjoin.js";
 
+// The `io` feature is unavailable in WASM, so fetching OHTTP keys is
+// implemented here against Node's HTTP and TLS clients.
+export {
+    fetchOhttpKeys,
+    fetchOhttpKeysBytes,
+    type FetchOhttpKeysOptions,
+} from "./http.js";
+
 // Now import the bindings so we can:
 // - initialize them
 // - export them as namespaced objects as the default export.
