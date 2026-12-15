@@ -15,13 +15,14 @@ const KEYS_PATH = "/.well-known/ohttp-gateway";
  * Upper bound on the size of an OHTTP key configuration response body.
  *
  * Derived from the key config wire format (RFC 9458): `key_id(1) + kem_id(2) +
- * public key(65) + cipher suite vector length(2) + cipher suites`, where the
- * suite vector is u16-length-bounded. This mirrors `MAX_OHTTP_KEYS_BODY_LEN`
- * in the payjoin crate. A larger response cannot decode, so it is rejected
- * before being buffered, rather than letting a hostile directory exhaust
- * memory.
+ * public key(65) + cipher suite vector length(2) + cipher suites`. Each cipher
+ * suite is four bytes (a KDF and an AEAD identifier), so the suites take at most
+ * 65532 bytes: the largest multiple of four that a u16 length can hold. This
+ * mirrors `MAX_OHTTP_KEYS_BODY_LEN` in the payjoin crate. A larger response
+ * cannot decode, so it is rejected before being buffered, rather than letting a
+ * hostile directory exhaust memory.
  */
-const MAX_BODY_BYTES = 1 + 2 + 65 + 2 + 65535 - 3;
+const MAX_BODY_BYTES = 1 + 2 + 65 + 2 + 65532;
 
 /** Limit for the whole fetch when the caller does not give one. */
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -29,9 +30,12 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 export interface FetchOhttpKeysOptions {
     /**
      * DER-encoded certificate the directory is expected to present, trusted in
-     * addition to the system roots. Intended for test setups that run a
-     * directory with a self-signed certificate; leave it unset in production so
-     * only the system trust store applies.
+     * addition to the roots bundled with Node. Intended for test setups that run
+     * a directory with a self-signed certificate. Leave it unset in production,
+     * so Node's default trust store applies.
+     *
+     * Setting it replaces the roots Node would otherwise load, including any
+     * named by `NODE_EXTRA_CA_CERTS`, for this connection.
      */
     certificate?: Uint8Array;
     /** Serves the same purpose as `certificate`, for an HTTPS relay. */
@@ -45,8 +49,10 @@ export interface FetchOhttpKeysOptions {
  * the directory never observes the client's IP address.
  *
  * The relay is used as an HTTP `CONNECT` proxy: the request for the keys is
- * tunnelled through it, and TLS to the directory runs inside that tunnel, so
- * the relay sees only ciphertext.
+ * tunnelled through it. For an `https:` directory, TLS runs inside that tunnel,
+ * so the relay sees only ciphertext. For an `http:` directory the relay sees the
+ * request and the response in clear, and can alter the keys it returns, so use
+ * `https:` unless the relay is trusted.
  *
  * Node.js only. Browsers cannot open `CONNECT` tunnels, and expose no TLS
  * client to run inside one, so there is no web implementation yet.
@@ -186,12 +192,18 @@ function openTunnel(
 ): Promise<net.Socket> {
     return new Promise((resolve, reject) => {
         const authority = `${target.hostname}:${portOf(target)}`;
+        const relayHost = bareHost(relay);
         const requestOptions: https.RequestOptions = {
-            host: bareHost(relay),
+            host: relayHost,
             port: portOf(relay),
             method: "CONNECT",
             path: authority,
             headers: { Host: authority },
+            // Node takes the TLS server name from the Host header when this is
+            // unset, which would name the directory to the relay. Name the relay
+            // instead. An empty name sends no SNI for an IP address, where
+            // undefined would still fall back to the Host header.
+            servername: net.isIP(relayHost) ? "" : relayHost,
             signal,
             ca: trustRoots(relayCertificate),
         };

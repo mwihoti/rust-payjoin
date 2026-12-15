@@ -40,12 +40,18 @@ OHTTP relay, so the directory never observes your IP address:
 ```js
 import { fetchOhttpKeys, uniffiInitAsync } from "payjoin";
 
+// Replace these with your relay and directory URLs.
+const ohttpRelayUrl = "https://relay.example";
+const directoryUrl = "https://directory.example";
+
 await uniffiInitAsync();
 const ohttpKeys = await fetchOhttpKeys(ohttpRelayUrl, directoryUrl);
 ```
 
-The relay is used as an HTTP `CONNECT` proxy, and TLS to the directory runs
-inside that tunnel, so the relay sees only ciphertext. Browsers can neither open
+The relay is used as an HTTP `CONNECT` proxy. For an `https://` directory, TLS
+runs inside that tunnel, so the relay sees only ciphertext. For an `http://`
+directory the relay sees the response in clear and can alter the keys, so use
+`https://` unless the relay is trusted. Browsers can neither open
 a `CONNECT` tunnel nor run a TLS client inside one, so this is available to node
 consumers only. A web application needs its own backend, or another trusted
 source, to supply the keys.
