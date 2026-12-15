@@ -1,0 +1,269 @@
+import { X509Certificate } from "node:crypto";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+import { OhttpKeys } from "./generated/payjoin.js";
+
+/**
+ * RFC 9540 well-known path the payjoin directory serves its OHTTP key
+ * configuration from.
+ */
+const KEYS_PATH = "/.well-known/ohttp-gateway";
+
+/**
+ * Upper bound on the size of an OHTTP key configuration response body.
+ *
+ * Derived from the key config wire format (RFC 9458): `key_id(1) + kem_id(2) +
+ * public key(65) + cipher suite vector length(2) + cipher suites`, where the
+ * suite vector is u16-length-bounded. This mirrors `MAX_OHTTP_KEYS_BODY_LEN`
+ * in the payjoin crate. A larger response cannot decode, so it is rejected
+ * before being buffered, rather than letting a hostile directory exhaust
+ * memory.
+ */
+const MAX_BODY_BYTES = 1 + 2 + 65 + 2 + 65535 - 3;
+
+/** Limit for the whole fetch when the caller does not give one. */
+const DEFAULT_TIMEOUT_MS = 10_000;
+
+export interface FetchOhttpKeysOptions {
+    /**
+     * DER-encoded certificate the directory is expected to present, trusted in
+     * addition to the system roots. Intended for test setups that run a
+     * directory with a self-signed certificate; leave it unset in production so
+     * only the system trust store applies.
+     */
+    certificate?: Uint8Array;
+    /** Serves the same purpose as `certificate`, for an HTTPS relay. */
+    relayCertificate?: Uint8Array;
+    /** Limit for the whole fetch, in milliseconds. Defaults to 10 seconds. */
+    timeoutMs?: number;
+}
+
+/**
+ * Fetches the OHTTP keys from a payjoin directory through an OHTTP relay, so
+ * the directory never observes the client's IP address.
+ *
+ * The relay is used as an HTTP `CONNECT` proxy: the request for the keys is
+ * tunnelled through it, and TLS to the directory runs inside that tunnel, so
+ * the relay sees only ciphertext.
+ *
+ * Node.js only. Browsers cannot open `CONNECT` tunnels, and expose no TLS
+ * client to run inside one, so there is no web implementation yet.
+ */
+export async function fetchOhttpKeys(
+    ohttpRelayUrl: string,
+    directoryUrl: string,
+    options: FetchOhttpKeysOptions = {},
+): Promise<OhttpKeys> {
+    const bytes = await fetchOhttpKeysBytes(
+        ohttpRelayUrl,
+        directoryUrl,
+        options,
+    );
+    return OhttpKeys.decode(bytes);
+}
+
+/**
+ * Fetches the encoded OHTTP key configuration, as {@link fetchOhttpKeys} does,
+ * without decoding it.
+ *
+ * Useful to a caller that caches or persists the configuration, or that holds a
+ * payjoin module other than this one and so must decode the bytes itself.
+ */
+export async function fetchOhttpKeysBytes(
+    ohttpRelayUrl: string,
+    directoryUrl: string,
+    options: FetchOhttpKeysOptions = {},
+): Promise<ArrayBuffer> {
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const signal = AbortSignal.timeout(timeoutMs);
+
+    let body: Buffer;
+    try {
+        body = await fetchKeys(ohttpRelayUrl, directoryUrl, options, signal);
+    } catch (error) {
+        if (signal.aborted) {
+            throw new Error(`fetchOhttpKeys timed out after ${timeoutMs} ms`, {
+                cause: error,
+            });
+        }
+        throw error;
+    }
+
+    // Buffer.concat may return a view into Node's shared allocation pool, whose
+    // backing ArrayBuffer holds unrelated bytes around ours, so copy out
+    // exactly this body's range.
+    return body.buffer.slice(
+        body.byteOffset,
+        body.byteOffset + body.byteLength,
+    ) as ArrayBuffer;
+}
+
+async function fetchKeys(
+    ohttpRelayUrl: string,
+    directoryUrl: string,
+    options: FetchOhttpKeysOptions,
+    signal: AbortSignal,
+): Promise<Buffer> {
+    const relay = parseUrl(ohttpRelayUrl, "ohttpRelayUrl");
+    const directory = parseUrl(directoryUrl, "directoryUrl");
+    const keysUrl = new URL(KEYS_PATH, directory);
+
+    const tunnel = await openTunnel(
+        relay,
+        keysUrl,
+        options.relayCertificate,
+        signal,
+    );
+    try {
+        return await getThroughTunnel(
+            tunnel,
+            keysUrl,
+            options.certificate,
+            signal,
+        );
+    } finally {
+        tunnel.destroy();
+    }
+}
+
+function parseUrl(value: string, name: string): URL {
+    let url: URL;
+    try {
+        url = new URL(value);
+    } catch {
+        throw new TypeError(`${name} is not a valid URL: ${value}`);
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+        throw new TypeError(`${name} scheme must be http or https`);
+    }
+    if (url.username !== "" || url.password !== "") {
+        throw new TypeError(`${name} must not contain credentials`);
+    }
+    return url;
+}
+
+function portOf(url: URL): number {
+    if (url.port !== "") return Number(url.port);
+    return url.protocol === "https:" ? 443 : 80;
+}
+
+/** `URL.hostname` keeps the brackets around an IPv6 address; sockets want it bare. */
+function bareHost(url: URL): string {
+    return url.hostname.replace(/^\[(.*)\]$/, "$1");
+}
+
+function toPem(der: Uint8Array): string {
+    return new X509Certificate(der).toString();
+}
+
+/** Asks the relay to open a TCP tunnel to the directory. */
+function openTunnel(
+    relay: URL,
+    target: URL,
+    relayCertificate: Uint8Array | undefined,
+    signal: AbortSignal,
+): Promise<net.Socket> {
+    return new Promise((resolve, reject) => {
+        const authority = `${target.hostname}:${portOf(target)}`;
+        const requestOptions: https.RequestOptions = {
+            host: bareHost(relay),
+            port: portOf(relay),
+            method: "CONNECT",
+            path: authority,
+            headers: { Host: authority },
+            signal,
+            ca: relayCertificate ? toPem(relayCertificate) : undefined,
+        };
+        const request =
+            relay.protocol === "https:"
+                ? https.request(requestOptions)
+                : http.request(requestOptions);
+
+        // Node emits "connect" for any answer to a CONNECT request, including a
+        // refusal, so the status decides whether a tunnel actually opened.
+        request.once("connect", (response, socket) => {
+            if (response.statusCode !== 200) {
+                socket.destroy();
+                reject(
+                    new Error(
+                        `relay refused CONNECT: HTTP ${response.statusCode}`,
+                    ),
+                );
+                return;
+            }
+            resolve(socket);
+        });
+        request.once("error", reject);
+        request.end();
+    });
+}
+
+/**
+ * Sends the request for the keys through the tunnel, running TLS inside it when
+ * the directory is HTTPS.
+ */
+function getThroughTunnel(
+    tunnel: net.Socket,
+    url: URL,
+    certificate: Uint8Array | undefined,
+    signal: AbortSignal,
+): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+        const host = bareHost(url);
+        const connection =
+            url.protocol === "https:"
+                ? tls.connect({
+                      socket: tunnel,
+                      host,
+                      // An IP address is not a valid SNI name.
+                      servername: net.isIP(host) ? undefined : host,
+                      ca: certificate ? toPem(certificate) : undefined,
+                  })
+                : tunnel;
+
+        const request = http.request({
+            // Reuse the tunnel rather than letting an agent dial out directly.
+            createConnection: () => connection,
+            method: "GET",
+            path: url.pathname + url.search,
+            headers: { Host: url.host, Accept: "application/ohttp-keys" },
+            signal,
+        });
+
+        request.once("response", (response) => {
+            const status = response.statusCode ?? 0;
+            if (status < 200 || status >= 300) {
+                response.resume();
+                reject(new Error(`fetchOhttpKeys failed: HTTP ${status}`));
+                return;
+            }
+
+            const chunks: Buffer[] = [];
+            let size = 0;
+            response.on("data", (chunk: Buffer) => {
+                size += chunk.length;
+                if (size > MAX_BODY_BYTES) {
+                    reject(
+                        new Error(
+                            `response body exceeds ${MAX_BODY_BYTES} bytes`,
+                        ),
+                    );
+                    request.destroy();
+                    return;
+                }
+                chunks.push(chunk);
+            });
+            response.once("end", () => resolve(Buffer.concat(chunks)));
+            response.once("close", () => {
+                if (!response.complete) {
+                    reject(new Error("response ended before it was complete"));
+                }
+            });
+            response.once("error", reject);
+        });
+        request.once("error", reject);
+        request.end();
+    });
+}

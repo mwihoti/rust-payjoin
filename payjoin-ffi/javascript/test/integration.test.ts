@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import {
+    fetchOhttpKeysBytes,
     payjoin as nodejsPayjoin,
     uniffiInitAsync as nodejsUniffiInitAsync,
 } from "payjoin";
@@ -625,10 +626,13 @@ async function testIntegrationV2ToV2(
     const directory = services.directoryUrl();
     const ohttpRelay = services.ohttpRelayUrl();
     services.waitForServicesReady();
-    const ohttpKeysBytes = services.fetchOhttpKeys();
-    const ohttpKeys = payjoin.OhttpKeys.decode(
-        ohttpKeysBytes.buffer as ArrayBuffer,
-    );
+    // Fetch the keys the way an integrator would, through the relay, rather
+    // than with the Rust test helper. Each module under test has its own WASM
+    // instance, so decode the bytes with the one being exercised.
+    const ohttpKeysBytes = await fetchOhttpKeysBytes(ohttpRelay, directory, {
+        certificate: services.cert(),
+    });
+    const ohttpKeys = payjoin.OhttpKeys.decode(ohttpKeysBytes);
 
     const recvPersister = new InMemoryReceiverPersister();
     const recvProcessor = new ReceiverProcessor(
